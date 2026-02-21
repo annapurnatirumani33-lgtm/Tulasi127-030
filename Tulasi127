@@ -1,0 +1,228 @@
+import os
+import cv2
+import base64
+import numpy as np
+from flask import Flask, request, jsonify, render_template_string
+from flask_cors import CORS
+from deepface import DeepFace
+import google.generativeai as genai
+
+app = Flask(__name__)
+CORS(app)
+
+# --- 1. CONFIGURATION ---
+GEMINI_API_KEY = "YOUR_GEMINI_API_KEY" # Replace with your real key
+genai.configure(api_key=GEMINI_API_KEY)
+model = genai.GenerativeModel('gemini-1.5-flash')
+
+# --- 2. TULASI127 SYSTEM PROMPT ---
+SYSTEM_PROMPT = (
+    "Your name is Tulasi127. You are an AI companion who sees emotions. "
+    "You analyze the user's face and provide empathetic, short voice responses."
+)
+
+# --- 3. PREMIUM DASHBOARD UI ---
+HTML_UI = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Sentient Pro | Tulasi127 Voice Edition</title>
+    <style>
+        :root { --accent: #3b82f6; --bg: #020617; --card: rgba(30, 41, 59, 0.5); }
+        body { 
+            background: var(--bg); color: #f8fafc; font-family: 'Inter', sans-serif;
+            margin: 0; padding: 20px; display: flex; justify-content: center;
+        }
+        .container { 
+            display: grid; grid-template-columns: 1fr 400px; gap: 20px; 
+            width: 100%; max-width: 1400px; height: 90vh;
+        }
+        .panel { background: var(--card); backdrop-filter: blur(20px); border-radius: 24px; border: 1px solid rgba(255,255,255,0.1); padding: 20px; display: flex; flex-direction: column; }
+        
+        /* Media & Detection */
+        .video-wrapper { position: relative; border-radius: 15px; overflow: hidden; background: #000; flex-grow: 1; }
+        video, #preview-img { width: 100%; height: 100%; object-fit: contain; transform: scaleX(-1); }
+        #preview-img { display: none; transform: none; }
+        canvas#overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; transform: scaleX(-1); pointer-events: none; }
+
+        /* Emotion Percentages */
+        .metrics { margin-top: 15px; display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 10px; }
+        .emo-bar { background: rgba(0,0,0,0.3); padding: 10px; border-radius: 12px; text-align: center; border: 1px solid rgba(255,255,255,0.05); }
+        .val { display: block; font-weight: bold; color: var(--accent); font-size: 1.2rem; }
+        .lbl { font-size: 0.7rem; color: #94a3b8; text-transform: uppercase; }
+
+        /* Chat Panel */
+        #chat-box { flex-grow: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; margin-bottom: 15px; }
+        .msg { padding: 10px 15px; border-radius: 15px; max-width: 85%; font-size: 0.9rem; }
+        .bot { background: var(--accent); align-self: flex-start; }
+        .user { background: rgba(255,255,255,0.1); align-self: flex-end; }
+        
+        .upload-btn { background: #1e293b; border: 1px dashed var(--accent); padding: 10px; border-radius: 10px; cursor: pointer; text-align: center; margin-bottom: 10px; }
+        .input-group { display: flex; gap: 10px; }
+        input { flex-grow: 1; background: rgba(0,0,0,0.3); border: 1px solid #334155; border-radius: 8px; padding: 10px; color: white; }
+        button#send-btn { background: var(--accent); border: none; padding: 10px 20px; border-radius: 8px; color: white; cursor: pointer; font-weight: bold; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="panel">
+            <div class="video-wrapper">
+                <video id="web" autoplay muted></video>
+                <img id="preview-img" alt="Uploaded Preview">
+                <canvas id="overlay"></canvas>
+            </div>
+            
+            <div class="metrics" id="metrics-grid">
+                </div>
+        </div>
+
+        <div class="panel">
+            <h3 style="margin-top:0">Tulasi127 AI</h3>
+            <label class="upload-btn">
+                <span>Upload Photo for Analysis</span>
+                <input type="file" id="file-input" style="display:none" accept="image/*">
+            </label>
+            
+            <div id="chat-box">
+                <div class="msg bot">Hello! I'm Tulasi127. Upload a photo or look at the camera, and I'll analyze your mood.</div>
+            </div>
+
+            <div class="input-group">
+                <input type="text" id="user-msg" placeholder="Type to Tulasi..." onkeypress="if(event.key==='Enter') sendChat()">
+                <button id="send-btn" onclick="sendChat()">Talk</button>
+            </div>
+        </div>
+    </div>
+
+    <canvas id="buffer" style="display:none;"></canvas>
+
+    <script>
+        const emotions = ['angry', 'disgust', 'fear', 'happy', 'sad', 'surprise', 'neutral'];
+        const video = document.getElementById('web');
+        const previewImg = document.getElementById('preview-img');
+        const overlay = document.getElementById('overlay');
+        const buffer = document.getElementById('buffer');
+        const metricsGrid = document.getElementById('metrics-grid');
+        const chatBox = document.getElementById('chat-box');
+        let currentEmotion = "neutral";
+        let isUsingCamera = true;
+
+        // Initialize Metrics UI
+        emotions.forEach(e => {
+            metricsGrid.innerHTML += `<div class="emo-bar"><span class="val" id="v-${e}">0%</span><span class="lbl">${e}</span></div>`;
+        });
+
+        // Start Webcam
+        async function init() {
+            video.srcObject = await navigator.mediaDevices.getUserMedia({ video: true });
+            video.onloadedmetadata = () => { overlay.width = video.videoWidth; overlay.height = video.videoHeight; };
+        }
+
+        // Voice Synthesis
+        function speak(text) {
+            window.speechSynthesis.cancel();
+            const msg = new SpeechSynthesisUtterance(text);
+            const voices = window.speechSynthesis.getVoices();
+            msg.voice = voices.find(v => v.name.includes("Female")) || voices[0];
+            window.speechSynthesis.speak(msg);
+        }
+
+        // Process Frames
+        async function analyze(imageSrc = null) {
+            let dataUrl = imageSrc;
+            if(!dataUrl) {
+                const bCtx = buffer.getContext('2d');
+                buffer.width = 640; buffer.height = 480;
+                bCtx.drawImage(video, 0, 0, 640, 480);
+                dataUrl = buffer.toDataURL('image/jpeg', 0.5);
+            }
+
+            const res = await fetch('/analyze', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ image: dataUrl })
+            });
+            const data = await res.json();
+            
+            if(data.success) {
+                currentEmotion = data.dominant;
+                Object.entries(data.all).forEach(([emo, val]) => {
+                    document.getElementById(`v-${emo}`).innerText = Math.round(val) + "%";
+                });
+                drawBox(data.region);
+            }
+        }
+
+        function drawBox(r) {
+            const ctx = overlay.getContext('2d');
+            ctx.clearRect(0, 0, overlay.width, overlay.height);
+            ctx.strokeStyle = "#3b82f6"; ctx.lineWidth = 4;
+            ctx.strokeRect(r.x, r.y, r.w, r.h);
+        }
+
+        // File Upload Handler
+        document.getElementById('file-input').onchange = (e) => {
+            const file = e.target.files[0];
+            const reader = new FileReader();
+            reader.onload = (event) => {
+                isUsingCamera = false;
+                video.style.display = 'none';
+                previewImg.style.display = 'block';
+                previewImg.src = event.target.result;
+                analyze(event.target.result);
+            };
+            reader.readAsDataURL(file);
+        };
+
+        // Chat Handler
+        async function sendChat() {
+            const input = document.getElementById('user-msg');
+            const text = input.value;
+            if(!text) return;
+            addMsg(text, 'user'); input.value = "";
+
+            const res = await fetch('/chat', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ message: text, emotion: currentEmotion })
+            });
+            const data = await res.json();
+            addMsg(data.response, 'bot');
+            speak(data.response);
+        }
+
+        function addMsg(t, type) {
+            const d = document.createElement('div'); d.className = `msg ${type}`; d.innerText = t;
+            chatBox.appendChild(d); chatBox.scrollTop = chatBox.scrollHeight;
+        }
+
+        init();
+        setInterval(() => { if(isUsingCamera) analyze(); }, 1500);
+    </script>
+</body>
+</html>
+"""
+
+# --- 4. BACKEND LOGIC ---
+@app.route('/')
+def home(): return render_template_string(HTML_UI)
+
+@app.route('/analyze', methods=['POST'])
+def analyze():
+    try:
+        raw = request.json['image'].split(",")[1]
+        img = cv2.imdecode(np.frombuffer(base64.b64decode(raw), np.uint8), cv2.IMREAD_COLOR)
+        res = DeepFace.analyze(img, actions=['emotion'], enforce_detection=False)
+        return jsonify({"success": True, "dominant": res[0]['dominant_emotion'], "all": res[0]['emotion'], "region": res[0]['region']})
+    except: return jsonify({"success": False})
+
+@app.route('/chat', methods=['POST'])
+def chat():
+    msg = request.json['message']; emo = request.json['emotion']
+    prompt = f"{SYSTEM_PROMPT}\nUser looks {emo}.\nUser says: {msg}"
+    response = model.generate_content(prompt)
+    return jsonify({"response": response.text})
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000)
